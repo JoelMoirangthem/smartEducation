@@ -82,7 +82,18 @@ The chat and approval endpoints stream newline-delimited messages. Each line sta
 
 #### Provider behavior
 
-The [provider selector](backend/agent-py/llm.py) picks the first configured provider in the order AgentRouter, Sarvam, NVIDIA. During a run, the handler can switch on recognized quota, authentication and stalled-stream errors. It stops switching once a non-read tool returns. If the proposed alternative has already failed during that run, the handler ends the attempt even when another provider is configured. See [provider selection and limits](README.md#provider-selection-and-limits) for an example.
+The [provider selector](backend/agent-py/llm.py#L54-L99) starts with the first configured provider in this order — AgentRouter, Sarvam, NVIDIA. The [turn handler](backend/agent-py/service.py#L293-L325) can switch providers on recognized billing, authentication or stalled-stream errors. It asks for **one** alternative. If that provider has already failed in the same run, the handler returns an error.
+
+| Configured providers | What happens during a run | Providers attempted |
+| --- | --- | --- |
+| All three | AgentRouter reports a quota error after a read. Sarvam responds. | AgentRouter → Sarvam |
+| All three | AgentRouter reports a quota error, then Sarvam stalls. The selector proposes AgentRouter again, so the run ends with an error. | AgentRouter → Sarvam |
+| AgentRouter and NVIDIA | AgentRouter reports a quota error. NVIDIA responds. | AgentRouter → NVIDIA |
+| Sarvam and NVIDIA | Sarvam stalls. NVIDIA responds. | Sarvam → NVIDIA |
+| All three | A write tool returns, then AgentRouter reports a quota error. | AgentRouter only |
+| All three | AgentRouter returns an unrelated error such as `invalid field`. | AgentRouter only |
+
+A non-read tool result stops automatic switching for the rest of that invocation. The handler [initializes the provider and retry flags](backend/agent-py/service.py#L204-L211) each time `run_turn` starts, including when an approval resumes a paused turn. Before repeating an interrupted update, check whether the change already took effect.
 
 By default the [turn handler](backend/agent-py/service.py) waits up to 90 seconds for the next graph event. The [configuration](backend/agent-py/config.py) sets `AGENT_MAX_STEPS` to 12. The [rate limit settings](backend/agent-py/ratelimit.py) specify 20 chat requests and 60 approval requests per minute.
 
