@@ -1,167 +1,113 @@
-# 🎓 SmartEducation — AI-Powered School Operations Platform
+# SmartEducation
 
-An end-to-end education platform with **AI face attendance**, a full academic suite (marks, notices, notes, timetable, exams, fees, library, transport), and an **agentic AI assistant** that operates the entire platform for you — reading data instantly and executing writes behind **human-approval cards**, just like a coding agent.
+SmartEducation is a school management platform for attendance, coursework, fees, notices and other day-to-day operations. Its chat interface offers a tutor for study questions and an assistant that can work with school records.
 
-```
-┌──────────────────┐   REST / Socket.io   ┌─────────────────────┐
-│  React SPA       │◄────────────────────►│  Express API        │
-│  (Vite :5173)    │                      │  (:5000)            │
-└────────┬─────────┘                      └──────────┬──────────┘
-         │ /api/v1/agent/*  /api/v1/ai/chat          │
-         ▼                                           ▼
-┌─────────────────────────────┐        ┌──────────────────────────┐
-│  Agent Service (FastAPI)    │        │  MongoDB                 │
-│  :8000 · deepagents/langgraph│◄─────►│  users · marks · notices │
-│  77 native tools over Mongo  │ relay │  chatsessions · audit…   │
-└─────────────────────────────┘ socket └──────────────────────────┘
-         │                                            ▲
-         ▼                                            │
-┌─────────────────────────────┐        ┌──────────────┴───────────┐
-│  LLM Providers              │        │  Face Service (Flask)    │
-│  AgentRouter → Sarvam →     │        │  :5001 DeepFace/Facenet  │
-│  NVIDIA (auto failover)     │        │  Fernet-encrypted faces  │
-└─────────────────────────────┘        └──────────────────────────┘
-```
+## How the assistant works
 
-## ✨ Highlights
+The assistant has **77 registered tools** across eight [Python modules](backend/agent-py/tools). Each user gets the subset permitted for their role. Use the agent health endpoint to check the registry size in a running instance.
 
-- 🤖 **Conversational platform operator** — *“delete all students with no class”*, *“assign everyone to B.Tech CS 2026”*, *“create a notice about exams at 2 PM”* — the agent parses intent, resolves references (“first 2 classes”, “that class”), composes its own MongoDB queries, and executes.
-- 🛡️ **Human-in-the-loop by design** — reads are instant; every write/destructive action pauses mid-turn with a permission card showing the exact command and how many documents it will affect. Nothing changes until you click **Approve**.
-- 🧠 **Multi-provider LLM failover** — if the primary provider dies mid-conversation (out of credits, stalls), the turn automatically continues on the next configured provider. Never hangs, never lies about success.
-- 📸 **AI face attendance** — DeepFace/Facenet embeddings, Fernet-encrypted at rest, live video recognition with confidence thresholds.
-- 📚 **Full academic suite** — classes, subjects, academic years, attendance (QR + face), marks, notices, notes, timetable, exams, fees & payments, library, transport, inventory, leave requests, parent linking, real-time notifications.
-- 🔐 **Security first** — JWT everywhere (including Socket.io handshake), role-based access, ownership checks, rate limiting, bcrypt passwords, sanitized audit trail for every agent action.
+| Example | What happens |
+| --- | --- |
+| “Show my profile.” | The assistant can retrieve permitted information without an approval prompt. |
+| “Show the latest notices.” | The assistant can query the [notice tools](backend/agent-py/tools/communication.py) and summarize the results. |
+| “Create a notice about Friday’s science fair.” | For a permitted user, the assistant presents the proposed change for review. The user can approve or reject it. |
 
-## 🧱 Tech Stack
+The [agent builder](backend/agent-py/core.py) filters tools by role. The [approval policy](backend/agent-py/approval.py) pauses write and destructive operations with a LangGraph interrupt. The [chat interface](frontend/src/components/chat/ChatPage.jsx) renders the [approval card](frontend/src/components/chat/ApprovalCard.jsx) and sends the decision back to the service.
 
-| Layer | Technology |
-|---|---|
-| Frontend | React 19, Vite 7, Tailwind CSS v4, Socket.io-client |
-| API Backend | Node.js 18+, Express 5, Mongoose 9, Socket.io |
-| Agent Service | Python 3.12, FastAPI, deepagents, LangGraph, Motor (async MongoDB) |
-| Face Service | Python, Flask, DeepFace (Facenet 512-D), OpenCV |
-| Database | MongoDB |
+### Provider selection and limits
 
-## 🚀 Quick Start
+The [model configuration](backend/agent-py/llm.py) supports AgentRouter, Sarvam and NVIDIA, in that order of preference. The [turn handler](backend/agent-py/service.py) can retry with an alternate provider after certain quota, authentication or stalled-stream errors. It stops switching providers after a non-read tool returns during that run.
 
-### Prerequisites
+**A third attempt is not guaranteed.** If AgentRouter and then Sarvam fail, the selector can return the already-failed AgentRouter. The handler discards it and may end the turn without trying NVIDIA. Check the last tool result before repeating a request that changes data.
 
-- **Node.js 18+**
-- **Python 3.10+** (with `pip` and `venv`)
-- **MongoDB** running locally (`mongod`) or an Atlas URI
+## School features
 
-```bash
+The dashboard covers classes, subjects, attendance, marks, timetables, notices, exams, fees and library operations. Face recognition runs in a separate service. The tutor chat and the school assistant share the FastAPI process and have separate routes.
+
+## Architecture
+
+| Component | Local port | Responsibility |
+| --- | ---: | --- |
+| [React and Vite](frontend/vite.config.js) | 5173 | Dashboard, chat, approvals and development proxy |
+| [Express and Socket.IO](backend/src/server.js) | 5000 | Accounts, academic APIs and real-time events |
+| [FastAPI agent service](backend/agent-py/main.py) | 8000 | Tutor chat, role-based tools, streaming and approvals |
+| [Flask face service](face-service/app_deepface.py) | 5001 | Face enrollment and recognition for attendance |
+
+The API and agent use MongoDB. In development, Vite sends `/api/v1/agent` and `/api/v1/ai/chat` to FastAPI and other `/api` requests to Express.
+
+## Local setup
+
+Use Node.js 20.19+ on the 20.x line or 22.12 and later, npm, Python 3.12 with `venv`, and a running local MongoDB instance. Start with a disposable database and sample records.
+
+```sh
 git clone https://github.com/JoelMoirangthem/smartEducation.git
 cd smartEducation
 ```
 
-### 1 · Configure environment
+### 1. Configure the services
 
-```bash
-# Backend — copy example and fill in secrets
-cp backend/.env.example backend/.env
+On a fresh checkout, copy [backend/.env.example](backend/.env.example) to `backend/.env`. Keep local configuration files out of version control.
 
-# Face service — generates encryption key automatically
-(cd face-service && python3 generate_key.py)
+| Setting | Value to supply |
+| --- | --- |
+| `MONGODB_URI` | A MongoDB connection string with a database name, such as `mongodb://127.0.0.1:27017/smarteducation_demo` |
+| `JWT_SECRET` and `AGENT_RELAY_SECRET` | Separate, randomly generated values for authentication and internal events |
+| `CORS_ORIGIN` | The frontend origin, normally `http://localhost:5173` |
+| `AGENTROUTER_API_KEY`, `SARVAM_API_KEY`, `NVIDIA_API_KEY` | Set at least one for agent requests. Leave unused providers blank. |
 
-# Frontend (optional — empty file uses the dev proxy)
-touch frontend/.env
+See the [agent settings](backend/agent-py/config.py) for model selection, timeouts and approval expiry.
+
+### 2. Install the agent dependencies
+
+The [agent requirements file](backend/agent-py/requirements.txt) covers only part of the imports. Install the additional packages in the same environment. These commands assume Python 3.12. The agent [imports](backend/agent-py/core.py) the Deep Agents profile API, including `HarnessProfile` and `register_harness_profile`.
+
+**Linux or macOS**
+
+```sh
+cd backend/agent-py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt deepagents motor PyJWT slowapi python-dotenv bcrypt openai
+.venv/bin/python -m pip check
+cd ../..
+bash scripts/start-all.sh
 ```
 
-`backend/.env` key settings:
+The [shell launcher](scripts/start-all.sh) checks for a local `mongod` process, starts all four services and writes logs to `logs/`. If you use hosted MongoDB, start the services individually as described in the [technical guide](DOCUMENTATION.md#running-services-individually).
 
-```env
-PORT=5000
-MONGODB_URI=mongodb://localhost:27017/attendance_db
-JWT_SECRET=<random 64-hex string>
-CORS_ORIGIN=http://localhost:5173
+**Windows PowerShell**
 
-# --- AI providers (any one enables the agent; priority top→down) ---
-AGENTROUTER_API_KEY=...      # https://agentrouter.org  (primary)
-SARVAM_API_KEY=...           # https://console.sarvam.ai
-NVIDIA_API_KEY=...           # https://build.nvidia.com
+The [Windows launcher](scripts/start-all.bat) starts the frontend, Express API and face service. Launch FastAPI separately. Open both terminals in the repository root.
 
-# --- Optional extras ---
-GROQ_API_KEY=...             # AI tutor explain/quiz fallbacks
-CLOUDINARY_URL=...           # avatar uploads (optional)
+In the first terminal, run the launcher.
+
+```powershell
+.\scripts\start-all.bat
 ```
 
-> 💡 The agent works with any OpenAI-compatible endpoint. See `backend/.env.example` for the full list of knobs (timeouts, step limits, approval TTL).
+In the second terminal, prepare and start the agent.
 
-### 2 · Run everything
-
-```bash
-./scripts/start-all.sh        # Linux/macOS — starts all four services
-# Windows: scripts/start-all.bat
+```powershell
+cd backend\agent-py
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt deepagents motor PyJWT slowapi python-dotenv bcrypt openai
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-| Service | URL | Health check |
-|---|---|---|
-| Frontend | http://localhost:5173 | — |
-| API Backend | http://localhost:5000 | `/api/v1/health` |
-| Agent Service | http://localhost:8000 | `/health` |
-| Face Service | http://localhost:5001 | `/health` |
+### 3. Check the installation
 
-Stop everything: `./scripts/stop-all.sh` · Individual restarts: `scripts/restart-{agent,backend,services}.sh`
+Open the local health endpoints for [Express](http://localhost:5000/api/v1/health), [FastAPI](http://127.0.0.1:8000/health) and [Flask](http://localhost:5001/health). In the agent response, check `configured`, `reachable` and `tools` separately. A reachable provider still needs to support the configured model.
 
-Logs land in `logs/`.
+1. Open [admin registration](http://localhost:5173/register/admin) to create the first administrator. The [registration controller](backend/src/controllers/auth.controller.js) closes admin self-registration after the first account. `ALLOW_PUBLIC_REGISTRATION` controls other roles.
+2. Create a sample academic year and class in the admin dashboard. Open [chat](http://localhost:5173/chat) and select **Agent**.
+3. Ask to list notices, then request a test notice. Reject the proposed change and check that no notice was added.
 
-### 3 · First-time bootstrap
+### Local data
 
-1. Open **http://localhost:5173/register/admin** → create the first admin *(self-registration closes after the first admin exists)*
-2. In **Admin Dashboard**: create an Academic Year → Class → Subjects → teacher/student accounts
-3. Students optionally register their face at `/face-register` (5–15 photos)
-4. Teachers start face/QR attendance from `/attendance`
-5. Open **/chat → Agent mode** and try:
-   - *“Show me all students”*
-   - *“Assign every student to \<class name\>”*
-   - *“Create a notice for tomorrow's English session at 2 PM”*
+The launchers call the [face key generator](face-service/generate_key.py) when `face-service/.env` is missing. Check that `EMBEDDING_ENCRYPTION_KEY` is set before enrolling anyone. Without a key, the face service can store embeddings in plaintext. Keep the key with your private deployment configuration.
 
-## 🤖 The Agentic AI Assistant
+## Further reading
 
-Switch to **Agent mode** in `/chat`. The assistant is not a chatbot bolted on top — it's an operator wired directly into MongoDB:
-
-| Action type | Behavior |
-|---|---|
-| **Reads** (`list_users`, `db_find`, stats…) | execute instantly |
-| **Writes** (create/update, `db_insert`, `db_modify`) | pause → approval card → you decide |
-| **Destructive** (deletes, cascades) | red confirmation card with live match count |
-
-**Intent-driven, not hardcoded:** the model translates your words into its own queries. Ask *"delete the first 2 classes"* and it lists classes, resolves positions 0–1, shows you the exact command plus *"would match 2 document(s)"*, and only then acts.
-
-**Safety rails**
-
-- Collection allowlist + blocked operators (`$where`, `$function`…) — no JS injection
-- Password fields rejected in raw DB commands (bcrypt lives in proper tools)
-- Zero-match operations report *"matched 0 documents — NOTHING was changed"*
-- Self-deletion impossible; soft-deleted records visible to admins via `include_inactive`
-- Every executed/denied action lands in the `agentactionlogs` audit collection (secrets scrubbed)
-
-**Provider failover** — configure several keys; when one dies mid-turn (quota, stall, auth), the turn transparently switches to the next and tells you it did.
-
-## 📜 Scripts
-
-| Script | Purpose |
-|---|---|
-| `scripts/start-all.sh` | Launch frontend + backend + agent + face service |
-| `scripts/stop-all.sh` | Stop everything |
-| `scripts/test-agent.sh` | End-to-end agent verification battery |
-| `scripts/restart-agent.sh` | Restart the Python agent service |
-| `scripts/restart-backend.sh` | Restart the Express API |
-
-## 📚 Documentation
-
-- **[DOCUMENTATION.md](DOCUMENTATION.md)** — full architecture, REST API reference, data schemas, deployment guide, troubleshooting
-- **[FACE_ATTENDANCE_GUIDE.md](FACE_ATTENDANCE_GUIDE.md)** — face enrollment, thresholds, tuning
-- **[docs/superpowers/specs/](docs/superpowers/specs/)** — design specs (agentic architecture, approval protocol)
-
-## 🔒 Security Notes
-
-- All `.env` files are gitignored — never commit real keys
-- Face embeddings are encrypted at rest (Fernet/AES); biometric raw images are never persisted
-- Admin self-registration auto-closes after bootstrap (`ALLOW_PUBLIC_REGISTRATION=true` reopens it)
-- CORS whitelist, no query-string tokens, bcrypt cost 10+
-
----
-
-Built with ❤️ as a full-stack demonstration of production-minded agentic AI: powerful enough to operate the whole school, restrained enough to never act without you.
+- [API, data model, service startup and troubleshooting](DOCUMENTATION.md)
+- [Face attendance guide](FACE_ATTENDANCE_GUIDE.md)
+- [Design specifications](docs/superpowers/specs/)

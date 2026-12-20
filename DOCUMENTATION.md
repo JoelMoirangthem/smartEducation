@@ -1,48 +1,27 @@
-# AI Attendance & Smart Education Platform — Documentation
+# SmartEducation technical guide
 
-Comprehensive technical documentation for the Smart Education Platform, featuring AI-based face attendance, real-time notifications, and AI-powered academic assistance (Gemini + Groq, with rule-based fallback).
+Use the [local setup guide](README.md#local-setup) for prerequisites, environment settings and launch commands. The following sections describe which service handles each request and how to check the results.
 
----
+## Architecture
 
-## 🏗️ Architecture Overview
+| Component | Responsibility | Entry point |
+| --- | --- | --- |
+| React and Vite | Browser application, including the tutor and agent chat modes | [Routes](frontend/src/App.jsx) and [chat](frontend/src/components/chat/ChatPage.jsx) |
+| Express | Authentication, school APIs, Socket.IO and the startup probe for the agent | [Server](backend/src/server.js) |
+| FastAPI | Agent and tutor streaming endpoints, MongoDB tools and approval handling | [Agent routes](backend/agent-py/main.py) and [tutor](backend/agent-py/tutor.py) |
+| Flask | Face registration, matching and removal | [DeepFace service](face-service/app_deepface.py) |
+| MongoDB | School records, chat sessions and agent audit events | [Agent data access](backend/agent-py/db.py) |
 
-The system follows a decoupled, service-oriented architecture:
+The [Vite proxy](frontend/vite.config.js) routes `/api/v1/agent` and `/api/v1/ai/chat` to port 8000 before the general `/api` rule sends requests to port 5000. Preserve this order when configuring a reverse proxy.
 
-```
-┌──────────────┐      REST / Socket.io       ┌──────────────────┐
-│  React SPA   │ ◄─────────────────────────► │  Node.js Express │
-│  (Vite :5173)│                             │  Backend (:5000) │
-└──────────────┘                             └──────────────────┘
-                                                     │
-                         ┌───────────────────────────┼───────────────────┐
-                         ▼                           ▼                   ▼
-              ┌─────────────────────┐      ┌──────────────┐     ┌──────────────┐
-              │ Python Face Service │      │  MongoDB     │     │  Cloudinary  │
-              │  (Flask :5001)      │      │  (Atlas/Local)│    │  (avatars)   │
-              └─────────────────────┘      └──────────────┘     └──────────────┘
-                         │
-                         ▼
-              ┌──────────────────────────────┐
-              │ AI Providers (fallback chain)│
-              │  Gemini → Groq → OpenAI →    │
-              │  rule-based                 │
-              └──────────────────────────────┘
-```
+## Backend API
 
-### Component Breakdown
-1. **Frontend**: Single Page Application (SPA) built with React 19 + Vite. Tailwind CSS + custom CSS for styling. Socket.io-client for real-time features (JWT-authenticated handshake).
-2. **Backend**: RESTful API built with Express 5. Handles business logic, authentication (JWT), role-based authorization, and orchestrates AI/Face services. Socket.io server with JWT middleware.
-3. **Face Service**: Python microservice (`DeepFace`/Facenet engine by default) dedicated to biometric processing. Fernet-encrypted embeddings at rest.
-4. **Database**: MongoDB (Mongoose 9) for users, attendance, marks, notes, notices, notifications, chat sessions.
-
----
-
-## 📡 Backend API Depth (all under `/api/v1`)
+The abbreviated paths below use the `/api/v1` prefix. The agent table gives complete paths.
 
 ### 🔐 Authentication (`/auth`)
 | Method | Path | Description | Access |
 |---|---|---|---|
-| POST | `/auth/register` | Register the **first admin** (bootstrap) | Public (rate-limited) |
+| POST | `/auth/register` | Create the first administrator or register a permitted non-admin account | Public (rate-limited) |
 | POST | `/auth/login` | JWT login (role-aware) | Public (rate-limited) |
 | POST | `/auth/admin/create-user` | Admin creates teacher/student accounts | Admin |
 
@@ -59,7 +38,7 @@ The system follows a decoupled, service-oriented architecture:
 ### 📸 AI Face Attendance (`/face-attendance`) — all require JWT
 | Method | Path | Description |
 |---|---|---|
-| POST | `/face-attendance/register` | Send 5–15 face images → Python service builds encrypted centroid embedding (rate-limited) |
+| POST | `/face-attendance/register` | Send 5–15 face images → Python service builds a centroid embedding (rate-limited) |
 | POST | `/face-attendance/mark` | Frame-by-frame recognition → marks attendance with 5s cooldown (rate-limited) |
 | GET | `/face-attendance/check/:userId` | Check registration status |
 | GET | `/face-attendance/health` | Python service health + registered count |
@@ -76,29 +55,36 @@ The system follows a decoupled, service-oriented architecture:
 ### 🤖 AI Tutor & Coach (`/ai`)
 | Method | Path | Description |
 |---|---|---|
-| POST | `/ai/explain` | Simplified explanations (Gemini → Groq → OpenAI) |
+| POST | `/ai/explain` | Simplified explanations of course material |
 | POST | `/ai/quiz` | Auto-generates 5 MCQs from study material |
 | POST | `/ai/analyze` | Performance coaching from marks (AI with rule-based fallback) |
 | POST | `/ai/chat` | **Streaming** chat with session persistence — served by the Python agent service (`:8000`) |
 | GET | `/ai/sessions`, `/ai/sessions/:id` | Chat history (filter by `?mode=tutor\|agent`) |
 | DELETE | `/ai/sessions/:id` | Delete a session |
 
-### 🤖 Agentic AI Assistant (Python service `:8000/api/v1/agent`) — performs every feature on the user's behalf
-| Method | Path | Description |
-|---|---|---|
-| POST | `/api/v1/agent/chat` | Runs an agent turn: plans, calls tools, streams `[EVT]` events (rate-limited) |
-| POST | `/api/v1/agent/approve` | `{approvalId, decision: approve\|reject}` — executes or rejects a pending write, resumes the turn |
-| GET | `/api/v1/agent/health` | Provider connectivity + native tool count (JWT-protected; unauthenticated probe at service root `/health`) |
+### School operations assistant
 
-**Design**: the agent runs entirely in the **Python service** (`backend/agent-py/`, FastAPI) — a deepagents LLM loop (Sarvam, OpenAI-compatible) over **70 native tools** that query MongoDB directly via Motor with the same permission checks, ownership rules and socket side-effects as the controllers (Node is out of the agent path). Realtime pushes relay through Express `POST /api/v1/internal/emit` (shared `AGENT_RELAY_SECRET`). The tutor chat (`POST /api/v1/ai/chat`) also lives here; Node keeps `/ai/explain|quiz|analyze` and session CRUD.
+| Method | Path | Behavior |
+| --- | --- | --- |
+| POST | `/api/v1/agent/chat` | Start a turn with a nonempty `message`. Optional fields include `history` and `sessionId`. |
+| POST | `/api/v1/agent/approve` | Submit `approvalId` and a `decision` of `approve` or `reject` to resume a paused turn. |
+| GET | `/api/v1/agent/health` | Check provider status and tool count with an authenticated request. |
+| GET | `/health` | Probe the FastAPI service directly on port 8000 without a session. |
 
-**Approval model (hybrid)**: read tools execute instantly; write tools pause the turn via a LangGraph `interrupt()` and emit an `approval` event; destructive tools emit `severity: "destructive"` and require explicit confirm. Turn state is held in memory (`AGENT_APPROVAL_TTL_MIN`, default 15 min). Role checks happen *before* approvals — a role-forbidden tool never reaches the model.
+#### Tools and approvals
 
-**Wire protocol** (chunked `text/plain`, one JSON per line): `[EVT] {"type":"intent|agent_start|agent_done|token|tool_start|tool_result|approval|session|answer|done|error", …}`. Tokens stream live during every LLM leg; the final `answer` carries authoritative text the frontend reconciles against.
+1. At startup the service imports [eight tool modules](backend/agent-py/tools/__init__.py). They declare 77 distinct tool names. The health endpoint reports the full registry size.
+2. The [agent builder](backend/agent-py/core.py) filters tools by the user’s role. A teacher and a student can therefore see different tools.
+3. A read tool can run directly. For a write or destructive operation, the [approval policy](backend/agent-py/approval.py) pauses execution. The [approval card](frontend/src/components/chat/ApprovalCard.jsx) shows the proposed arguments and a preview when available.
+4. The [turn handler](backend/agent-py/service.py) checks the requesting user before resuming. If several interrupts are pending together, the decision applies to the batch. The service keeps pending approvals in memory. A cleanup task runs once per minute and expires turns older than 15 minutes by default, measured from the start of the turn. Set `AGENT_APPROVAL_TTL_MIN` to change the limit.
 
-**Safety**: JWT on all agent routes (PyJWT), slowapi limits (20 chat/min, 60 approve/min); every executed action is logged to `agentactionlogs` (user, tool, severity, sanitized args — passwords/tokens scrubbed, status); step budget (12/turn) and provider timeout prevent runaway loops.
+The chat and approval endpoints stream newline-delimited messages. Each line starts with `[EVT] ` followed by a JSON object. Common event types include `token`, `tool_start`, `tool_result`, `approval`, `answer`, `error` and `done`. An approval event pauses the turn until a decision arrives.
 
-**Frontend**: the `/chat` page has a **Tutor \| Agent** toggle; the Vite dev proxy routes `/api/v1/agent` + `/api/v1/ai/chat` to `:8000` before the generic `/api` rule to Express. The stream parser renders a live step feed (✓/✗ chips), streaming token buffer, approval cards with payload preview, and a destructive "Confirm Delete" style. Verification: `bash scripts/test-agent.sh` or `node backend/scripts/dev/agent_smoke.js`.
+#### Provider behavior
+
+The [provider selector](backend/agent-py/llm.py) picks the first configured provider in the order AgentRouter, Sarvam, NVIDIA. During a run, the handler can switch on recognized quota, authentication and stalled-stream errors. It stops switching once a non-read tool returns. If the proposed alternative has already failed during that run, the handler ends the attempt even when another provider is configured. See [provider selection and limits](README.md#provider-selection-and-limits) for an example.
+
+By default the [turn handler](backend/agent-py/service.py) waits up to 90 seconds for the next graph event. The [configuration](backend/agent-py/config.py) sets `AGENT_MAX_STEPS` to 12. The [rate limit settings](backend/agent-py/ratelimit.py) specify 20 chat requests and 60 approval requests per minute.
 
 ### 🛠️ Admin (`/admin`)
 Classes, subjects, academic years CRUD; `GET /students`, `GET /users`, `PUT /users/:id/update-academic`, `GET /stats`.
@@ -129,21 +115,21 @@ Classes, subjects, academic years CRUD; `GET /students`, `GET /users`, `PUT /use
 
 Two engines ship in `face-service/`:
 
-1. **Primary: `app_deepface.py`** — `DeepFace` with the **Facenet** model (512-D vectors).
-   - Registration: ≥5 images (default) with a detectable face each → average embedding ("centroid") → **Fernet/AES encrypted** → pickled to `embeddings.pkl`.
+1. **Primary: `app_deepface.py`** — `DeepFace` with the **Facenet** model.
+   - Registration: ≥5 images (default) with a detectable face each → average embedding ("centroid") → encrypted with Fernet when a key is configured → pickled to `embeddings.pkl`.
    - Recognition: live frame → Facenet embedding → L2 distance vs all registrants → match if `distance < FACE_THRESHOLD` (default `0.68`) **and** confidence ≥ `MIN_CONFIDENCE` (default `35%`).
    - Encryption key from `EMBEDDING_ENCRYPTION_KEY` in `face-service/.env` (generate via `generate_key.py`, which writes `.env` for you).
    - Backward-compatible decrypt: old plaintext embeddings remain readable.
-2. **Fallback: `app.py`** — `face_recognition` (dlib) engine, 128-D encodings, same API contract, threshold default `0.5`.
+2. **Alternative engine: `app.py`** — `face_recognition` (dlib) engine, 128-D encodings, same API contract, threshold default `0.5`.
 
-### API contract (both engines)
+### Primary service endpoints
 - `GET /health` → `{ status, registered_faces, encryption_enabled, threshold }`
 - `POST /register-face` `{ studentId, images: [base64...] }` → 200 `{ message, images_processed, ... }` | 400 if <5 valid faces
 - `POST /recognize-face` `{ image: base64 }` → 200 `{ recognized, studentId?, confidence?, distance?, reason? }`
 - `DELETE /delete-face/<studentId>`
 
 ### Environment variables (`face-service/.env`)
-```
+```env
 EMBEDDING_ENCRYPTION_KEY=   # generate_key.py
 EMBEDDINGS_FILE=embeddings.pkl
 FLASK_PORT=5001
@@ -163,83 +149,54 @@ FLASK_DEBUG=false
 
 ---
 
-## 🚀 Setup & Deployment
+## Running services individually
 
-### 1. Prerequisites
-- Node.js 18+ (tested on v24)
-- Python 3.9+ (face service; pip + venv)
-- MongoDB (local: `mongodb-org` package; or Atlas URI)
+Follow the [environment and dependency setup](README.md#local-setup) first. The shell launcher looks for a local `mongod` process. For a hosted database or a custom development environment, use separate terminals to start the four services. Each example starts in the repository root on Linux or macOS.
 
-### 2. Environment files (all gitignored)
-| File | Purpose |
-|---|---|
-| `backend/.env` | Backend config — copy from `backend/.env.example` |
-| `face-service/.env` | Face config — run `python generate_key.py` to create |
-| `frontend/.env` | Optional; leave empty to use dev proxy |
+**Agent service**
 
-```env
-# backend/.env
-PORT=5000
-MONGODB_URI=mongodb://localhost:27017/attendance_db   # or Atlas mongodb+srv://...
-JWT_SECRET=<random 64-hex string>
-JWT_EXPIRES_IN=1d
-PYTHON_SERVICE_URL=http://localhost:5001
-GROQ_API_KEY=...
-GROQ_MODEL=llama-3.3-70b-versatile
-GEMINI_API_KEY=            # optional
-OPENAI_API_KEY=            # optional
-CORS_ORIGIN=http://localhost:5173,http://127.0.0.1:5173
-LLM_BASE_URL=https://api.sarvam.ai/v1     # Agentic AI (OpenAI-compatible)
-LLM_API_KEY=...                           # enables the agent
-LLM_MODEL=sarvam-105b
-AGENT_MAX_STEPS=12
-AGENT_MAX_TOKENS=4096
-AGENT_TIMEOUT_MS=90000
-AGENT_APPROVAL_TTL_MIN=15
+```sh
+cd backend/agent-py
+.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-### 3. Install & run
+**Face service**
 
-**Linux/macOS** (one command):
-```bash
-./scripts/start-all.sh       # starts face :5001, backend :5000, frontend :5173
-./scripts/stop-all.sh        # stops everything
-```
-(Individual services: `--face-only`, `--backend-only`, `--frontend-only`)
-
-**Windows**: double-click `scripts/start-all.bat` (or `face-service/start.bat` for face only).
-
-**Manual:**
-```bash
-# Backend (port 5000)
-cd backend && npm install && npm start
-
-# Frontend (port 5173)
-cd frontend && npm install && npm run dev
-
-# Face service (port 5001)
+```sh
 cd face-service
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-./venv/bin/python generate_key.py      # creates .env with encryption key
-./venv/bin/python app_deepface.py      # primary engine
-
-# MongoDB
-sudo systemctl enable --now mongod     # or mongosh / docker
+python3 -m venv venv
+venv/bin/python -m pip install -r requirements.txt
+if [ ! -f .env ]; then venv/bin/python generate_key.py; fi
+venv/bin/python app_deepface.py
 ```
 
-### 4. First-time bootstrap
-1. Open `http://localhost:5173/register/admin` and create the first admin account.
-2. As admin: create Academic Year → Class → Subjects → teachers/students (`Admin Dashboard`).
-3. **Student**: `face-register` page → capture 5–15 photos.
-4. **Teacher**: `face-attendance` → initialize session (subject + class) → start scan → faces are recognized and marked in real time; `Data Export` downloads the CSV.
+**Express API**
 
----
+```sh
+cd backend
+npm ci
+npm start
+```
 
-## 🛠️ Debugging & Health Checks
-- Frontend: `http://localhost:5173`
-- Backend: `http://localhost:5000/api/v1/health`
-- Face service: `http://localhost:5001/health`
-- Logs (Linux): `logs/face-service.log`, `logs/backend.log`, `logs/frontend.log`
+**Frontend**
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+## Debugging and health checks
+
+| Symptom | What to check |
+| --- | --- |
+| Frontend loads but the API fails | Open `http://localhost:5000/api/v1/health`. Check `MONGODB_URI` and `JWT_SECRET` in `backend/.env`. |
+| Chat returns a proxy error | Check `http://127.0.0.1:8000/health`. On Windows, start the agent separately from the batch launcher. |
+| Agent starts but requests fail | Compare `configured` with `reachable` and check that the selected model is available. The provider probe does not run a chat request. |
+| Approval is missing after a restart | Pending approval state is kept in the service process. Check the affected records before repeating the request. |
+| Face service is unavailable | Check `http://localhost:5001/health` and the face service environment. Verify `encryption_enabled` before enrollment. |
+
+The shell launcher writes `frontend.log`, `backend.log`, `agent-service.log` and `face-service.log` under `logs/`. Keep logs private because requests can contain personal data.
 
 ### Face service troubleshooting
 | Symptom | Fix |
@@ -248,14 +205,12 @@ sudo systemctl enable --now mongod     # or mongosh / docker
 | `Only N valid faces detected` | Better lighting, face centered, different angles; ≥5 valid needed |
 | `Face not recognized` | Re-register with better photos; relax `FACE_THRESHOLD` (e.g. 0.8) in face-service/.env |
 | Wrong student matched | Stricter threshold (e.g. 0.5) + raise `MIN_CONFIDENCE` |
-| First request is slow | Expected — Facenet model loads on demand (~5s) |
+| First request is slow | Allow time for the initial model load and check the face service log. |
 
 ---
 
-## 🔒 Security measures
-- JWT auth on all protected routes and the **socket.io handshake** (no unauthenticated room joining).
-- Role checks on attendance/marks/notices/notes/admin endpoints (ownership enforced).
-- Rate limiting on login/register/face endpoints.
-- Fernet-encrypted face embeddings at rest (key in face-service/.env).
-- Password hashing (bcrypt), CORS whitelist, no query-string tokens.
-- Admin self-registration is allowed **only for the first admin** (set `ALLOW_PUBLIC_REGISTRATION=true` to re-enable).
+## Account and data handling
+
+- The [registration controller](backend/src/controllers/auth.controller.js) allows only the first administrator to self-register. The `ALLOW_PUBLIC_REGISTRATION` flag controls non-admin self-registration.
+- Configure separate values for `JWT_SECRET` and `AGENT_RELAY_SECRET` in the local environment. Keep keys outside the repository.
+- The [face service](face-service/app_deepface.py) uses Fernet when `EMBEDDING_ENCRYPTION_KEY` is configured. It can store plaintext embeddings if the key is missing. Use synthetic records for local exercises.
